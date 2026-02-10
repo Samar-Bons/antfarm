@@ -194,7 +194,8 @@ function parseAndInsertStories(output: string, runId: string): void {
 
 // ── Abandoned Step Cleanup ──────────────────────────────────────────
 
-const ABANDONED_THRESHOLD_MS = 15 * 60 * 1000; // 15 minutes
+const DEFAULT_ABANDONED_THRESHOLD_MS = 15 * 60 * 1000; // 15 minutes
+const DEFAULT_LOOP_ABANDONED_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutes (loop stories do more work)
 
 /**
  * Find steps that have been "running" for too long and reset them.
@@ -204,15 +205,23 @@ const ABANDONED_THRESHOLD_MS = 15 * 60 * 1000; // 15 minutes
  *   Instead, we check the *current story's* updated_at. If stale, it means the agent
  *   session died mid-story. We use the story's retry_count (not the step's) so that
  *   individual story crashes don't exhaust the entire step.
+ *
+ * Each step can override the threshold via `abandoned_timeout_ms` in the workflow YAML.
  */
 function cleanupAbandonedSteps(): void {
   const db = getDb();
-  const cutoff = new Date(Date.now() - ABANDONED_THRESHOLD_MS).toISOString();
+  const now = Date.now();
 
   // ── Single steps: existing logic (step-level retries) ──
-  const abandonedSingleSteps = db.prepare(
-    "SELECT id, step_id, run_id, retry_count, max_retries FROM steps WHERE status = 'running' AND type != 'loop' AND updated_at < ?"
-  ).all(cutoff) as { id: string; step_id: string; run_id: string; retry_count: number; max_retries: number }[];
+  // Fetch all running single steps, then filter by their individual timeout
+  const runningSingleSteps = db.prepare(
+    "SELECT id, step_id, run_id, retry_count, max_retries, abandoned_timeout_ms, updated_at FROM steps WHERE status = 'running' AND type != 'loop'"
+  ).all() as { id: string; step_id: string; run_id: string; retry_count: number; max_retries: number; abandoned_timeout_ms: number | null; updated_at: string }[];
+
+  const abandonedSingleSteps = runningSingleSteps.filter(step => {
+    const threshold = step.abandoned_timeout_ms ?? DEFAULT_ABANDONED_THRESHOLD_MS;
+    return new Date(step.updated_at).getTime() < now - threshold;
+  });
 
   for (const step of abandonedSingleSteps) {
     const newRetry = step.retry_count + 1;
@@ -239,19 +248,26 @@ function cleanupAbandonedSteps(): void {
   // ── Loop steps with a current story: per-story retries ──
   // The step itself is allowed to stay "running" for the entire loop duration.
   // We only check if the *current story* has gone stale (agent died mid-story).
-  const abandonedLoopSteps = db.prepare(
-    `SELECT s.id as step_db_id, s.step_id, s.run_id,
+  const runningLoopSteps = db.prepare(
+    `SELECT s.id as step_db_id, s.step_id, s.run_id, s.abandoned_timeout_ms,
             st.id as story_db_id, st.story_id, st.title as story_title,
-            st.retry_count as story_retry_count, st.max_retries as story_max_retries
+            st.retry_count as story_retry_count, st.max_retries as story_max_retries,
+            st.updated_at as story_updated_at
      FROM steps s
      JOIN stories st ON s.current_story_id = st.id
      WHERE s.status = 'running' AND s.type = 'loop'
-       AND st.status = 'running' AND st.updated_at < ?`
-  ).all(cutoff) as {
-    step_db_id: string; step_id: string; run_id: string;
+       AND st.status = 'running'`
+  ).all() as {
+    step_db_id: string; step_id: string; run_id: string; abandoned_timeout_ms: number | null;
     story_db_id: string; story_id: string; story_title: string;
     story_retry_count: number; story_max_retries: number;
+    story_updated_at: string;
   }[];
+
+  const abandonedLoopSteps = runningLoopSteps.filter(row => {
+    const threshold = row.abandoned_timeout_ms ?? DEFAULT_LOOP_ABANDONED_THRESHOLD_MS;
+    return new Date(row.story_updated_at).getTime() < now - threshold;
+  });
 
   for (const row of abandonedLoopSteps) {
     const newStoryRetry = row.story_retry_count + 1;
@@ -281,9 +297,14 @@ function cleanupAbandonedSteps(): void {
   // ── Loop steps stuck "running" with no current story ──
   // Edge case: step is running but current_story_id is NULL and stale.
   // This shouldn't normally happen, but handle it defensively.
-  const stuckLoopSteps = db.prepare(
-    "SELECT id, step_id, run_id, retry_count, max_retries FROM steps WHERE status = 'running' AND type = 'loop' AND current_story_id IS NULL AND updated_at < ?"
-  ).all(cutoff) as { id: string; step_id: string; run_id: string; retry_count: number; max_retries: number }[];
+  const allStuckLoopSteps = db.prepare(
+    "SELECT id, step_id, run_id, retry_count, max_retries, abandoned_timeout_ms, updated_at FROM steps WHERE status = 'running' AND type = 'loop' AND current_story_id IS NULL"
+  ).all() as { id: string; step_id: string; run_id: string; retry_count: number; max_retries: number; abandoned_timeout_ms: number | null; updated_at: string }[];
+
+  const stuckLoopSteps = allStuckLoopSteps.filter(step => {
+    const threshold = step.abandoned_timeout_ms ?? DEFAULT_LOOP_ABANDONED_THRESHOLD_MS;
+    return new Date(step.updated_at).getTime() < now - threshold;
+  });
 
   for (const step of stuckLoopSteps) {
     // Reset to pending — the next claim will either pick the next story or finish the loop

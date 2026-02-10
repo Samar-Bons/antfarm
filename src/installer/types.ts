@@ -48,6 +48,7 @@ export type WorkflowStep = {
   input: string;
   expects: string;
   max_retries?: number;
+  abandoned_timeout_ms?: number;
   on_fail?: WorkflowStepFailure;
 };
 

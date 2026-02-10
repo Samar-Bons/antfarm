@@ -48,6 +48,7 @@ function migrate(db: DatabaseSync): void {
       output TEXT,
       retry_count INTEGER DEFAULT 0,
       max_retries INTEGER DEFAULT 2,
+      abandoned_timeout_ms INTEGER,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -81,6 +82,9 @@ function migrate(db: DatabaseSync): void {
   }
   if (!colNames.has("current_story_id")) {
     db.exec("ALTER TABLE steps ADD COLUMN current_story_id TEXT");
+  }
+  if (!colNames.has("abandoned_timeout_ms")) {
+    db.exec("ALTER TABLE steps ADD COLUMN abandoned_timeout_ms INTEGER");
   }
 
   // Add columns to runs table for backwards compat
